@@ -1,6 +1,9 @@
-const { app, BrowserWindow, Tray, Menu } = require("electron");
+const { app, BrowserWindow, Tray, Menu, dialog, ipcMain } = require("electron");
 if (require('electron-squirrel-startup')) app.quit();
+
+const setupHandler = require('./setup-handler');
 const path = require("path");
+const os   = require("os");
 const WebSocket = require("ws");
 const { execFile, spawn } = require("child_process");
 const fs = require("fs").promises;
@@ -95,6 +98,66 @@ function createWindow() {
         isMac ? { role: 'close' } : { role: 'quit' }
       ]
     },
+    // { role: 'editMenu' }
+    // Required for cut/copy/paste keyboard shortcuts to work in all windows.
+    // Without this, macOS never registers the clipboard roles with the app.
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        ...(isMac
+          ? [
+              { role: 'pasteAndMatchStyle' },
+              { role: 'delete' },
+              { role: 'selectAll' },
+              { type: 'separator' },
+              {
+                label: 'Speech',
+                submenu: [
+                  { role: 'startSpeaking' },
+                  { role: 'stopSpeaking' },
+                ],
+              },
+            ]
+          : [
+              { role: 'delete' },
+              { type: 'separator' },
+              { role: 'selectAll' },
+            ]),
+      ]
+    },
+    {
+      label: 'YubiKey',
+      submenu: [
+        {
+          label: '🔑 PGP Key Setup',
+          click: () => openSetupWindow(),
+        },
+        { type: 'separator' },
+        {
+          label: '🔒 Change PINs',
+          click: () => openSetupWindow('change-pin'),
+        },
+        {
+          label: '🔓 Unblock User PIN',
+          click: () => openSetupWindow('unblock-pin'),
+        },
+        { type: 'separator' },
+        {
+          label: '📤 Export Public Key for Transfer...',
+          // .catch() is required because Electron menu click handlers discard
+          // the returned promise — an unhandled rejection here would be silent.
+          click: () => exportPublicKeyDialog().catch((err) => {
+            console.error('exportPublicKeyDialog (menu bar) failed:', err);
+          }),
+        },
+      ]
+    },
     {
       role: 'help',
       submenu: [
@@ -122,6 +185,25 @@ function createTray() {
       click: () => {
         mainWindow.show();
       },
+    },
+    { type: "separator" },
+    {
+      label: "🔑 PGP Key Setup",
+      click: () => openSetupWindow(),
+    },
+    {
+      label: "🔒 Change PINs",
+      click: () => openSetupWindow('change-pin'),
+    },
+    {
+      label: "🔓 Unblock User PIN",
+      click: () => openSetupWindow('unblock-pin'),
+    },
+    {
+      label: "📤 Export Public Key for Transfer...",
+      click: () => exportPublicKeyDialog().catch((err) => {
+        console.error('exportPublicKeyDialog (tray) failed:', err);
+      }),
     },
     { type: "separator" },
     {
@@ -599,11 +681,318 @@ async function findGpgPath() {
   return null;
 }
 
+// ─── Setup wizard window ──────────────────────────────────────────────────────
+
+let setupWindow = null;
+
+// Whether the setup wizard window may be closed without a confirmation prompt.
+// Set to false by the renderer while an async operation is in progress so an
+// accidental click on the red X cannot interrupt mid-process state.
+let setupWindowCloseable = true;
+
+// Guards against opening a second "Operation in progress" confirm dialog while
+// the first is still on screen (e.g. user rage-clicks the red X).
+let setupCloseDialogOpen = false;
+
+// Human-readable titles for each wizard pathway, used to set the native
+// window title so the OS title bar and taskbar show the right label.
+const SETUP_WINDOW_TITLES = {
+  'new':          'New YubiKey Setup',
+  'migrate':      'New Computer Setup',
+  'change-pin':   'Change PINs',
+  'unblock-pin':  'Unblock User PIN',
+};
+
+/** Open (or focus) the one-shot setup wizard window.
+ *
+ * @param {string|null} pathway  Optional pathway key (e.g. 'change-pin',
+ *   'unblock-pin').  When provided the wizard skips the welcome screen and
+ *   starts directly at that pathway.  When the window is already open the
+ *   pathway is forwarded via IPC so the wizard can navigate without a reload.
+ */
+function openSetupWindow(pathway = null) {
+  const title = (pathway && SETUP_WINDOW_TITLES[pathway]) || 'PGP Key Setup';
+
+  if (setupWindow && !setupWindow.isDestroyed()) {
+    if (pathway) {
+      setupWindow.setTitle(title);
+      setupWindow.webContents.send('setup:navigate-pathway', pathway);
+    }
+    setupWindow.focus();
+    return;
+  }
+
+  setupWindow = new BrowserWindow({
+    width: 620,
+    height: 720,
+    resizable: false,
+    title,
+    // autoHideMenuBar avoids a brief menu-bar flash on Windows/Linux while
+    // loadFile is in flight (setMenuBarVisibility called after loadFile lets
+    // the bar render once before being hidden).
+    autoHideMenuBar: true,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      preload: path.join(__dirname, 'preload.js'),
+    },
+  });
+
+  // Pass the requested pathway via URL hash so setup.js can read it on load.
+  // loadFile's `hash` option sets window.location.hash without a network request.
+  // Use __dirname so the path resolves correctly regardless of CWD (e.g. when
+  // the app is launched from the macOS Dock or a packaged app bundle).
+  setupWindow.loadFile(path.join(__dirname, 'setup.html'), pathway ? { hash: pathway } : {});
+
+  // Intercept close events while an operation is in progress so the user
+  // cannot accidentally interrupt key generation, PIN changes, etc.
+  setupWindow.on('close', (event) => {
+    if (setupWindowCloseable) return; // nothing running — allow close normally
+    event.preventDefault();
+    if (setupCloseDialogOpen) return; // dialog already on screen — don't stack
+    setupCloseDialogOpen = true;
+    const dialogParent = setupWindow; // capture in case it's nulled out below
+    dialog.showMessageBox(dialogParent, {
+      type:      'warning',
+      title:     'Operation in progress',
+      message:   'An operation is currently running.',
+      detail:    'Closing now may leave your YubiKey in an incomplete or inconsistent state. Wait for the current step to finish, or close anyway if you want to start over.',
+      buttons:   ['Keep window open', 'Close anyway'],
+      defaultId: 0,
+      cancelId:  0,
+    }).then(({ response }) => {
+      setupCloseDialogOpen = false;
+      // The window may have been destroyed while the dialog was open (e.g.
+      // app quit, force close).  Re-check before calling .close() on it.
+      if (response === 1 && setupWindow && !setupWindow.isDestroyed()) {
+        setupWindowCloseable = true;
+        setupWindow.close();
+      }
+    }).catch(() => { setupCloseDialogOpen = false; });
+  });
+
+  setupWindow.on('closed', () => {
+    setupWindowCloseable = true; // reset for the next time the window is opened
+    setupCloseDialogOpen = false;
+    setupWindow = null;
+  });
+}
+
+// ─── Export public key dialog ─────────────────────────────────────────────────
+//
+// Triggered by the "Export Public Key for Transfer" button/menu item.
+// Finds the YubiKey-backed key, opens a native save dialog, writes the armored
+// public key, then shows a follow-up dialog explaining how to use the file.
+
+async function exportPublicKeyDialog() {
+  // Cheap pre-check: only list the keyring; no export, no card I/O beyond
+  // what `gpg --list-secret-keys` already does.  Splits the validation
+  // from the actual write so we don't perform redundant work and so the
+  // user can be told *immediately* if there is no card-backed key.
+  try {
+    await setupHandler.findCardBackedKeyFingerprints();
+  } catch (preCheckErr) {
+    await dialog.showMessageBox({
+      type: 'warning',
+      title: 'Export Public Key',
+      message: 'Could not find a YubiKey-backed key',
+      detail: preCheckErr.message,
+      buttons: ['OK'],
+    });
+    return;
+  }
+
+  // Prompt the user where to save the file.
+  // Desktop is the standard location on both macOS and Windows:
+  //   macOS   → ~/Desktop/gpg-bridge-public-key.asc
+  //   Windows → C:\Users\<name>\Desktop\gpg-bridge-public-key.asc
+  const saveResult = await dialog.showSaveDialog({
+    title: 'Save Public Key for Transfer',
+    defaultPath: path.join(os.homedir(), 'Desktop', 'gpg-bridge-public-key.asc'),
+    filters: [
+      { name: 'PGP Armored Key', extensions: ['asc'] },
+      { name: 'All Files', extensions: ['*'] },
+    ],
+  });
+
+  if (saveResult.canceled || !saveResult.filePath) return;
+
+  // Write the file
+  try {
+    await setupHandler.exportPublicKeyForTransfer(saveResult.filePath);
+  } catch (writeErr) {
+    await dialog.showMessageBox({
+      type: 'error',
+      title: 'Export Failed',
+      message: 'Could not export public key',
+      detail: writeErr.message,
+      buttons: ['OK'],
+    });
+    return;
+  }
+
+  // Success — tell the user what to do with the file
+  await dialog.showMessageBox({
+    type: 'info',
+    title: 'Public Key Exported',
+    message: 'Public key saved successfully',
+    detail:
+      `File: ${saveResult.filePath}\n\n` +
+      'To set up a new computer (macOS or Windows):\n' +
+      '1. Send this file to yourself via FlowCrypt (encrypted email).\n' +
+      '2. On the new computer, open GPG Bridge and choose "Moving to a New Computer".\n' +
+      '3. When prompted, click "Browse for Public Key File" and select this file.',
+    buttons: ['OK'],
+  });
+}
+
+// ─── Setup IPC handlers ───────────────────────────────────────────────────────
+//
+// Each handler forwards to setup-handler.js and streams progress events back
+// to the renderer that made the invoke call via event.sender.send().
+// These are registered once at app startup and persist for the app's lifetime.
+//
+// IPC contract: every handler registered through `safeHandle` returns a
+// uniform envelope { ok: true, value } on success or { ok: false, error } on
+// failure.  Handlers NEVER throw across the IPC boundary, which means:
+//   1. Electron does not log "Error invoking remote method 'X'" to stderr,
+//      so the main bridge window's console stays clean without the brittle
+//      regex filter we used to rely on.
+//   2. The renderer gets a predictable shape (see invokeAPI in setup.js).
+
+function registerSetupHandlers() {
+  // Helper: builds a sendProgress callback that routes to the invoking window.
+  // Guards against the window being destroyed before the async operation finishes.
+  const progress = (event) => (message, type) => {
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('setup:progress', { message, type });
+    }
+  };
+
+  // Wrap an async handler so exceptions become { ok:false, error } returns.
+  // The handler's natural return value (anything) becomes { ok:true, value }.
+  function safeHandle(channel, fn) {
+    ipcMain.handle(channel, async (event, ...args) => {
+      try {
+        const value = await fn(event, ...args);
+        return { ok: true, value };
+      } catch (err) {
+        const message = (err && err.message) ? err.message : String(err);
+        // Log to stdout (not stderr) so the main bridge window doesn't pick
+        // it up; the renderer surfaces the user-visible error itself.
+        console.log(`[setup IPC] ${channel} failed: ${message}`);
+        return { ok: false, error: message };
+      }
+    });
+  }
+
+  safeHandle('setup:get-platform', async () => process.platform);
+
+  safeHandle('setup:check-dependencies', async () => {
+    return setupHandler.checkDependencies();
+  });
+
+  safeHandle('setup:install-dependencies', async (event) => {
+    await setupHandler.autoInstallDependencies(progress(event));
+  });
+
+  safeHandle('setup:configure-gpg-agent', async (event) => {
+    await setupHandler.configureGpgAgent(progress(event));
+  });
+
+  safeHandle('setup:detect-yubikey', async () => {
+    return setupHandler.detectYubiKey();
+  });
+
+  safeHandle('setup:reset-openpgp', async (event) => {
+    await setupHandler.resetOpenPGP(progress(event));
+  });
+
+  safeHandle('setup:set-key-attributes', async (event) => {
+    await setupHandler.setKeyAttributes(progress(event));
+  });
+
+  safeHandle('setup:generate-key', async (event, { name, email }) => {
+    await setupHandler.generateKeyOnCard(name, email, progress(event));
+  });
+
+  safeHandle('setup:set-touch-policy', async (event) => {
+    await setupHandler.setTouchPolicy(progress(event));
+  });
+
+  safeHandle('setup:import-card-stub', async (event) => {
+    return await setupHandler.importCardStub(progress(event));
+  });
+
+  // Note: the "Export Public Key for Transfer" dialog is invoked directly
+  // from the native menu bar and tray (see openSetupWindow / createTray /
+  // the YubiKey menu submenu), which already run in the main process — they
+  // call exportPublicKeyDialog() without going through IPC.  No renderer
+  // path currently invokes it, so we don't expose an IPC handler for it.
+
+  // File-picker fallback for the migrate pathway when keyserver lookup fails.
+  // Opens a native open-file dialog, then imports the chosen public key file.
+  // Returns an explicit { canceled, imported } object so the renderer can
+  // discriminate the three outcomes (canceled / success / handler threw)
+  // without relying on undefined.
+  safeHandle('setup:import-public-key-file', async (event) => {
+    // Attach the dialog to the setup window so it appears as a child sheet on
+    // macOS and stays centred over the wizard on other platforms.  Guard
+    // against the race between window destruction and the 'closed' event
+    // (during which setupWindow is non-null but already destroyed).
+    const dialogParent = (setupWindow && !setupWindow.isDestroyed()) ? setupWindow : null;
+    const result = await dialog.showOpenDialog(dialogParent, {
+      title: 'Select Public Key File',
+      filters: [
+        { name: 'PGP Public Key', extensions: ['asc', 'pgp', 'gpg', 'pub', 'txt'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (result.canceled || !result.filePaths.length) {
+      return { canceled: true, imported: false };
+    }
+    await setupHandler.importPublicKeyFromFile(result.filePaths[0], progress(event));
+    return { canceled: false, imported: true, filePath: result.filePaths[0] };
+  });
+
+  safeHandle('setup:change-pins', async (event, { currentUserPin, currentAdminPin, newUserPin, newAdminPin }) => {
+    await setupHandler.changePins(currentUserPin, currentAdminPin, newUserPin, newAdminPin, progress(event));
+  });
+
+  // Convenience handler for the new-setup pathway.  The renderer only sends
+  // the user's chosen PINs; the factory defaults are filled in here so the
+  // renderer never needs to know or transmit them as plaintext over IPC.
+  safeHandle('setup:change-default-pins', async (event, { newUserPin, newAdminPin }) => {
+    await setupHandler.changeDefaultPinsToUserChoice(newUserPin, newAdminPin, progress(event));
+  });
+
+  safeHandle('setup:unblock-pin', async (event, { adminPin, newUserPin }) => {
+    await setupHandler.unblockPin(adminPin, newUserPin, progress(event));
+  });
+
+  safeHandle('setup:test-signing', async (event, { email } = {}) => {
+    return setupHandler.testSigning(email || null, progress(event));
+  });
+
+  // Renderer signals whether the window may be closed without confirmation.
+  // Locked (false) while any async operation is running; unlocked on completion.
+  ipcMain.on('setup:set-closeable', (_event, closeable) => {
+    setupWindowCloseable = !!closeable;
+  });
+
+  // Renderer-triggered window open (from the Setup button in index.html)
+  ipcMain.on('open-setup-window', (_event, pathway = null) => openSetupWindow(pathway));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 setupLogging();
 
 // Electron App Event Listeners
 app.whenReady().then(async () => {
   await initializeApp(); // Ensure 'temp' directory is created
+  registerSetupHandlers();
   createWindow();
   createTray();
 
@@ -623,6 +1012,15 @@ app.on("window-all-closed", () => {
   }
 });
 
+// Best-effort cleanup of any detached child processes (ykman) spawned by the
+// setup wizard.  `detached:true` on Unix makes the child its own process-
+// group leader so it would otherwise survive a parent crash; we kill the
+// whole group here.
+app.on("before-quit", () => {
+  try { setupHandler.killTrackedDetachedChildren && setupHandler.killTrackedDetachedChildren(); }
+  catch (_) { /* never block app quit on cleanup failure */ }
+});
+
 function setupLogging() {
   const originalLog = console.log;
   const originalError = console.error;
@@ -639,6 +1037,11 @@ function setupLogging() {
   console.error = (...args) => {
     const logMessage = `${new Date().toLocaleTimeString()}  ERROR: ${args.join(" ")}`;
     originalError.apply(console, args);
+    // Setup-wizard IPC errors no longer reach console.error — they are
+    // returned to the renderer as { ok:false, error } envelopes via
+    // safeHandle(), so the wizard surfaces them in its own output panel.
+    // Anything that reaches this path is a genuine main-process error
+    // worth showing in the main bridge window's log.
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("log-message", logMessage);
     }

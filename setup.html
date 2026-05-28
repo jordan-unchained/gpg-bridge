@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <!--
+    Content-Security-Policy: defense-in-depth on top of contextIsolation
+    and nodeIntegration:false.  The wizard never loads remote resources,
+    never inlines <script>, and never makes network connections from the
+    renderer (all GPG/ykman work happens in main via IPC).  'unsafe-inline'
+    is permitted for styles only because the existing inline style="…"
+    attributes scattered through this file would otherwise need to be
+    extracted into the stylesheet — a larger refactor.
+  -->
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
+  />
+  <title>PGP Key Setup</title>
+  <style>
+    /* ── Reset & base ─────────────────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: Arial, sans-serif;
+      background-color: #000;
+      color: #fff;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* Bridge image background — matches main window */
+    body::before {
+      content: "";
+      background-image: url("assets/bridge.png");
+      background-size: cover;
+      background-position: center;
+      opacity: 0.35;
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+    }
+
+    /* ── Layout shell ─────────────────────────────────────────────────── */
+    #wizard {
+      position: relative;
+      z-index: 1;
+      width: 580px;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    /* ── Header ──────────────────────────────────────────────────────── */
+    #wizard-header {
+      padding: 18px 24px 10px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      border-bottom: 1px solid rgba(255,255,255,0.12);
+    }
+
+    #wizard-title {
+      font-size: 15px;
+      font-weight: bold;
+      color: #fff;
+      flex: 1;
+    }
+
+    #step-counter {
+      font-size: 12px;
+      color: rgba(255,255,255,0.45);
+      white-space: nowrap;
+    }
+
+    /* ── Progress bar ─────────────────────────────────────────────────── */
+    #progress-bar-track {
+      height: 3px;
+      background: rgba(255,255,255,0.1);
+      position: relative;
+    }
+    #progress-bar-fill {
+      height: 100%;
+      background: #4fc3f7;
+      transition: width 0.35s ease;
+      width: 0%;
+    }
+
+    /* ── Step content area ────────────────────────────────────────────── */
+    #step-content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 24px 10px;
+    }
+
+    /* scrollbar styling */
+    #step-content::-webkit-scrollbar { width: 6px; }
+    #step-content::-webkit-scrollbar-track { background: rgba(255,255,255,0.05); }
+    #step-content::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 3px; }
+
+    /* All step sections hidden by default */
+    .step { display: none; }
+    .step.active { display: block; }
+
+    /* ── Shared step styles ───────────────────────────────────────────── */
+    .step-heading {
+      font-size: 20px;
+      font-weight: bold;
+      margin-bottom: 10px;
+      color: #fff;
+    }
+
+    .step-subtext {
+      font-size: 13px;
+      color: rgba(255,255,255,0.65);
+      line-height: 1.6;
+      margin-bottom: 16px;
+    }
+
+    /* ── Pathway selection cards ──────────────────────────────────────── */
+    #welcome-logo {
+      text-align: center;
+      padding: 12px 0 20px;
+    }
+    #welcome-logo img {
+      width: 56px;
+      opacity: 0.9;
+    }
+    #welcome-logo h1 {
+      font-size: 22px;
+      margin-top: 8px;
+    }
+    #welcome-logo p {
+      font-size: 13px;
+      color: rgba(255,255,255,0.55);
+      margin-top: 4px;
+    }
+
+    .pathway-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .pathway-card {
+      background: rgba(255,255,255,0.07);
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 10px;
+      padding: 16px 18px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .pathway-card:hover {
+      background: rgba(255,255,255,0.13);
+      border-color: rgba(79,195,247,0.6);
+    }
+    .pathway-card h3 {
+      font-size: 15px;
+      margin-bottom: 4px;
+    }
+    .pathway-card p {
+      font-size: 12px;
+      color: rgba(255,255,255,0.55);
+      line-height: 1.5;
+    }
+    .pathway-card .card-icon {
+      font-size: 22px;
+      margin-bottom: 6px;
+    }
+
+    /* ── Warning box ──────────────────────────────────────────────────── */
+    .warning-box {
+      background: rgba(255,170,0,0.12);
+      border: 1px solid rgba(255,170,0,0.4);
+      border-radius: 8px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+    .warning-box .warning-title {
+      font-size: 15px;
+      font-weight: bold;
+      color: #ffca28;
+      margin-bottom: 8px;
+    }
+    .warning-box p {
+      font-size: 13px;
+      color: rgba(255,255,255,0.8);
+      line-height: 1.6;
+      margin-bottom: 6px;
+    }
+    .warning-box p:last-child { margin-bottom: 0; }
+
+    /* ── Progress output panel (terminal) ─────────────────────────────── */
+    .output-panel {
+      background: rgba(0,0,0,0.7);
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 8px;
+      padding: 10px 12px;
+      height: 240px;
+      overflow-y: auto;
+      font-family: 'Menlo', 'Consolas', monospace;
+      font-size: 11px;
+      line-height: 1.5;
+    }
+    .output-panel::-webkit-scrollbar { width: 6px; }
+    .output-panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 3px; }
+
+    .out-line { margin-bottom: 2px; word-break: break-all; }
+    .out-line.output  { color: #ddd; }
+    .out-line.info    { color: #4fc3f7; }
+    .out-line.success { color: #66bb6a; }
+    .out-line.warning { color: #ffca28; }
+    .out-line.error   { color: #ef5350; }
+
+    /* ── Status indicator (spinner / check / cross) ───────────────────── */
+    .step-status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+      font-size: 13px;
+    }
+    .status-icon { font-size: 18px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spinning { display: inline-block; animation: spin 1s linear infinite; }
+
+    /* ── Detect YubiKey step ──────────────────────────────────────────── */
+    #detect-visual {
+      text-align: center;
+      padding: 20px 0 14px;
+      font-size: 52px;
+    }
+    #detect-result {
+      margin-top: 10px;
+      font-size: 13px;
+      min-height: 40px;
+    }
+    #detect-result.found {
+      color: #66bb6a;
+    }
+    #detect-result.not-found {
+      color: #ef5350;
+    }
+    #detected-devices {
+      background: rgba(102,187,106,0.1);
+      border: 1px solid rgba(102,187,106,0.3);
+      border-radius: 6px;
+      padding: 10px 14px;
+      margin-top: 10px;
+      font-family: monospace;
+      font-size: 12px;
+      line-height: 1.6;
+    }
+
+    /* ── User info form ───────────────────────────────────────────────── */
+    .form-group { margin-bottom: 18px; }
+    .form-group label {
+      display: block;
+      font-size: 12px;
+      color: rgba(255,255,255,0.6);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .form-group input {
+      width: 100%;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 14px;
+      color: #fff;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .form-group input::placeholder { color: rgba(255,255,255,0.3); }
+    .form-group input:focus { border-color: #4fc3f7; }
+    .form-group .field-error {
+      color: #ef5350;
+      font-size: 11px;
+      margin-top: 4px;
+      display: none;
+    }
+    .form-group.has-error input { border-color: #ef5350; }
+    .form-group.has-error .field-error { display: block; }
+
+    /* ── Default-PIN advisory warning ─────────────────────────────────── */
+    /* Shown inline beneath a PIN confirm field when the entered value
+       matches a known YubiKey factory default.  Advisory only — does not
+       block form submission. */
+    .pin-default-warning {
+      display: none;
+      background: rgba(255,170,0,0.1);
+      border: 1px solid rgba(255,170,0,0.4);
+      border-radius: 6px;
+      padding: 8px 12px;
+      margin-bottom: 14px;
+      font-size: 12px;
+      color: #ffca28;
+      line-height: 1.5;
+    }
+    .pin-default-warning.visible { display: block; }
+
+    /* ── Success screen ───────────────────────────────────────────────── */
+    /* These use class selectors so the same styles apply across all four
+       success steps without duplicate-ID violations (HTML requires unique IDs). */
+    .success-icon {
+      text-align: center;
+      font-size: 56px;
+      margin: 10px 0 16px;
+    }
+    .success-title {
+      text-align: center;
+      font-size: 22px;
+      font-weight: bold;
+      margin-bottom: 10px;
+    }
+    .success-subtext {
+      text-align: center;
+      font-size: 13px;
+      color: rgba(255,255,255,0.6);
+      margin-bottom: 20px;
+    }
+
+    .next-steps-box {
+      background: rgba(255,255,255,0.07);
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 8px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+    }
+    .next-steps-box h4 {
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: rgba(255,255,255,0.5);
+      margin-bottom: 10px;
+    }
+    .next-steps-box ol {
+      padding-left: 18px;
+    }
+    .next-steps-box li {
+      font-size: 13px;
+      color: rgba(255,255,255,0.8);
+      line-height: 1.7;
+    }
+
+    .vagabond-note {
+      background: rgba(255,170,0,0.1);
+      border: 1px solid rgba(255,170,0,0.35);
+      border-radius: 8px;
+      padding: 12px 16px;
+      font-size: 13px;
+      color: rgba(255,255,255,0.8);
+      line-height: 1.6;
+      margin-bottom: 14px;
+    }
+    .vagabond-note strong { color: #ffca28; }
+
+    /* ── Navigation bar ───────────────────────────────────────────────── */
+    #nav-bar {
+      border-top: 1px solid rgba(255,255,255,0.1);
+      padding: 14px 24px;
+      display: flex;
+      justify-content: flex-start;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .nav-btn {
+      padding: 9px 22px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: bold;
+      cursor: pointer;
+      border: none;
+      transition: opacity 0.15s, background 0.15s;
+    }
+    .nav-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    #btn-back {
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+    }
+    #btn-back:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
+
+    #btn-next {
+      background: #4fc3f7;
+      color: #000;
+      margin-left: auto;
+    }
+    #btn-next:hover:not(:disabled) { background: #81d4fa; }
+    #btn-next.danger {
+      background: #ef5350;
+      color: #fff;
+    }
+    #btn-next.danger:hover:not(:disabled) { background: #e53935; }
+    #btn-next.success-btn {
+      background: #66bb6a;
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+<div id="wizard">
+
+  <!-- ── Header ──────────────────────────────────────────────────────── -->
+  <div id="wizard-header">
+    <span id="wizard-title">PGP Key Setup</span>
+    <span id="step-counter"></span>
+  </div>
+  <div id="progress-bar-track">
+    <div id="progress-bar-fill"></div>
+  </div>
+
+  <!-- ── Step content ────────────────────────────────────────────────── -->
+  <div id="step-content">
+
+    <!-- WELCOME: pathway selection -->
+    <div class="step active" data-step="welcome">
+      <div id="welcome-logo">
+        <img src="assets/root-icon.png" alt="GPG Bridge" onerror="this.style.display='none'" />
+        <h1>PGP Key Setup</h1>
+        <p>Configure your YubiKey for PGP signing</p>
+      </div>
+      <div class="pathway-cards">
+        <div class="pathway-card" data-pathway="new">
+          <div class="card-icon">🔑</div>
+          <h3>New YubiKey Setup</h3>
+          <p>Setting up a brand-new YubiKey, or replacing a lost or damaged one. Installs required software and generates a new PGP key directly on the card.</p>
+          <p style="margin-top:10px;font-size:0.82em;color:#ef9a9a;">
+            ⚠ If your old YubiKey was lost or damaged, your previous PGP key cannot be recovered — it existed only on that hardware. A Coordinator will need to update the Vagabond policy with your new key after setup.
+          </p>
+        </div>
+        <div class="pathway-card" data-pathway="migrate">
+          <div class="card-icon">🔄</div>
+          <h3>Moving to a New Computer</h3>
+          <p>You already have a working YubiKey with a PGP key on it, and you're setting up a <strong>new or different computer</strong> to use it.</p>
+          <p style="margin-top:8px;">This installs the required software and registers your YubiKey with GPG on this machine.</p>
+          <p style="margin-top:10px;font-size:0.82em;color:#a5d6a7;">
+            ✓ Your YubiKey must be physically present.<br>
+            ✓ No key file export or transfer is needed — your private key lives only on the YubiKey and never leaves it.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- DEPS: install dependencies -->
+    <div class="step" data-step="deps">
+      <h2 class="step-heading">Installing Dependencies</h2>
+      <p class="step-subtext">Checking for required software and installing anything that is missing. This may take a few minutes on a fresh machine.</p>
+      <div class="warning-box" id="deps-admin-callout" hidden>
+        <div class="warning-title">Administrator (UAC) approval required</div>
+        <p>GPG4Win and YubiKey Manager install <strong>system-wide</strong>. Windows will show one or two <strong>Administrator</strong> prompts — click <strong>Yes</strong> on each. If you click No or close the prompt, installation is canceled and you can retry or install the tools yourself.</p>
+      </div>
+      <div class="step-status" id="deps-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="deps-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="deps-output"></div>
+    </div>
+
+    <!-- GPG-AGENT: configure -->
+    <div class="step" data-step="gpg-agent">
+      <h2 class="step-heading">Configuring GPG Agent</h2>
+      <p class="step-subtext">Writing the GPG agent configuration so it uses the system PIN dialog for YubiKey operations.</p>
+      <div class="step-status" id="gpgagent-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="gpgagent-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="gpgagent-output"></div>
+    </div>
+
+    <!-- DETECT-KEY: prompt user to insert YubiKey -->
+    <div class="step" data-step="detect-key">
+      <h2 class="step-heading">Connect Your YubiKey</h2>
+      <p class="step-subtext">Insert your YubiKey into a USB port, then click <strong>Detect YubiKey</strong>.</p>
+      <div id="detect-visual">🔐</div>
+      <div id="detect-result"></div>
+    </div>
+
+    <!-- RESET-KEY: wipe OpenPGP applet -->
+    <div class="step" data-step="reset-key">
+      <h2 class="step-heading">Reset YubiKey OpenPGP</h2>
+      <div class="warning-box">
+        <div class="warning-title">⚠ This will wipe all PGP keys from the YubiKey</div>
+        <p>The OpenPGP applet will be reset to factory defaults. All existing PGP keys stored on this YubiKey will be permanently deleted.</p>
+        <p>PINs will reset to: admin <strong>12345678</strong> · user <strong>123456</strong></p>
+      </div>
+      <div class="warning-box" style="background:rgba(239,83,80,0.1);border-color:rgba(239,83,80,0.4);">
+        <div class="warning-title" style="color:#ef9a9a;">⚠ You will set new PINs in the next steps — store them safely</div>
+        <p>After 3 incorrect <strong>Admin PIN</strong> attempts the Admin PIN is permanently blocked. The only recovery is another full factory reset, which <strong>permanently deletes your PGP key</strong>. You would need to start setup over and ask a Coordinator to update Vagabond with the new key.</p>
+        <p>After 3 incorrect <strong>User PIN</strong> attempts the User PIN is blocked, but can be unblocked using your Admin PIN via the Unblock User PIN pathway.</p>
+        <p><strong>Store both PINs somewhere safe before continuing.</strong></p>
+      </div>
+      <div class="step-status" id="reset-status" style="display:none">
+        <span class="status-icon spinning">⟳</span>
+        <span id="reset-status-text">Resetting...</span>
+      </div>
+      <div class="output-panel" id="reset-output" style="display:none"></div>
+    </div>
+
+    <!-- USER-INFO: name and email form -->
+    <div class="step" data-step="user-info">
+      <h2 class="step-heading">Your Information</h2>
+      <p class="step-subtext">This information will be embedded in your PGP key as your identity, and you will set the PINs used to access your YubiKey.</p>
+
+      <div class="form-group" id="group-name">
+        <label for="input-name">Full Name</label>
+        <input type="text" id="input-name" placeholder="Jane Smith" autocomplete="name" />
+        <div class="field-error" id="err-name">Please enter your full name.</div>
+      </div>
+      <div class="form-group" id="group-email">
+        <label for="input-email">Work Email Address</label>
+        <input type="email" id="input-email" placeholder="jane@example.com" autocomplete="email" />
+        <div class="field-error" id="err-email">Please enter a valid email address.</div>
+      </div>
+
+      <div class="warning-box" style="background:rgba(239,83,80,0.1);border-color:rgba(239,83,80,0.4);margin-top:6px;">
+        <div class="warning-title" style="color:#ef9a9a;">⚠ If you lose your Admin PIN, your YubiKey must be reset</div>
+        <p>After 3 incorrect <strong>Admin PIN</strong> attempts the Admin PIN is permanently blocked. The only recovery is a full factory reset, which <strong>permanently deletes your PGP key</strong>. You would need to start setup over.</p>
+        <p>After 3 incorrect <strong>User PIN</strong> attempts the User PIN is blocked, but can be unblocked using your Admin PIN via the Unblock User PIN pathway.</p>
+        <p><strong>Store both PINs somewhere safe before continuing.</strong></p>
+      </div>
+
+      <div class="form-group" id="group-user-pin">
+        <label for="input-user-pin">User PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 6 characters — required to sign)</span></label>
+        <input type="password" id="input-user-pin" placeholder="minimum 6 characters" autocomplete="new-password" />
+        <div class="field-error" id="err-user-pin">User PIN must be at least 6 characters.</div>
+      </div>
+      <div class="form-group" id="group-user-pin-confirm">
+        <label for="input-user-pin-confirm">Confirm User PIN</label>
+        <input type="password" id="input-user-pin-confirm" placeholder="repeat user PIN" autocomplete="new-password" />
+        <div class="field-error" id="err-user-pin-confirm">PINs do not match.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-user-pin-default">
+        ⚠ <strong>Default PIN detected.</strong> "123456" is the YubiKey factory default User PIN — anyone who knows YubiKey defaults can use your key. Choose a unique PIN.
+      </div>
+      <div class="form-group" id="group-admin-pin">
+        <label for="input-admin-pin">Admin PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 8 characters — required for admin operations)</span></label>
+        <input type="password" id="input-admin-pin" placeholder="minimum 8 characters" autocomplete="new-password" />
+        <div class="field-error" id="err-admin-pin">Admin PIN must be at least 8 characters.</div>
+      </div>
+      <div class="form-group" id="group-admin-pin-confirm">
+        <label for="input-admin-pin-confirm">Confirm Admin PIN</label>
+        <input type="password" id="input-admin-pin-confirm" placeholder="repeat admin PIN" autocomplete="new-password" />
+        <div class="field-error" id="err-admin-pin-confirm">PINs do not match.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-admin-pin-default">
+        ⚠ <strong>Default PIN detected.</strong> "12345678" is the YubiKey factory default Admin PIN — anyone who knows YubiKey defaults can perform admin operations. Choose a unique PIN.
+      </div>
+    </div>
+
+    <!-- SET-ATTRS: set Ed25519 key type -->
+    <div class="step" data-step="set-attrs">
+      <h2 class="step-heading">Configuring Key Type</h2>
+      <p class="step-subtext">Setting the YubiKey to use Ed25519 — a modern elliptic-curve algorithm for PGP signing.</p>
+      <div class="step-status" id="setattrs-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="setattrs-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="setattrs-output"></div>
+    </div>
+
+    <!-- GEN-KEY: generate key on card -->
+    <div class="step" data-step="gen-key">
+      <h2 class="step-heading">Generating Key on YubiKey</h2>
+      <p class="step-subtext">Creating your PGP key directly inside the YubiKey hardware. The private key never leaves the device.</p>
+      <p class="step-subtext">Your YubiKey will blink during generation — do not remove it.</p>
+      <div class="step-status" id="genkey-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="genkey-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="genkey-output"></div>
+    </div>
+
+    <!-- TOUCH-POLICY: require touch for signing -->
+    <div class="step" data-step="touch-policy">
+      <h2 class="step-heading">Setting Touch Policy</h2>
+      <p class="step-subtext">Requiring a physical press of the YubiKey for every signature — an important security measure.</p>
+      <div class="step-status" id="touch-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="touch-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="touch-output"></div>
+    </div>
+
+    <!-- EXPORT-KEY step removed — users export manually via terminal and transfer via FlowCrypt -->
+
+    <!-- CHANGE-PINS: apply user-chosen PINs after automated ops (new pathway) -->
+    <div class="step" data-step="change-pins">
+      <h2 class="step-heading">Setting Your PINs</h2>
+      <p class="step-subtext">Replacing the factory default PINs with the values you chose.</p>
+      <div class="step-status" id="changepins-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="changepins-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="changepins-output"></div>
+    </div>
+
+    <!-- IMPORT-STUB: import from YubiKey (new computer) -->
+    <div class="step" data-step="import-stub">
+      <h2 class="step-heading">Import Your Public Key</h2>
+      <p class="step-subtext">Your YubiKey is being registered with GPG. While that runs, follow the steps below to bring your public key from your old computer.</p>
+      <div class="step-status" id="import-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="import-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="import-output" style="display:none;"></div>
+
+      <!-- Always shown after card registration on a new machine. -->
+      <div id="import-file-fallback" style="display:none;margin-top:14px;">
+        <div class="warning-box">
+          <div class="warning-title">Import Your Public Key</div>
+          <p><strong>On your old computer</strong>, open GPG Bridge and click <strong>📤 Export Public Key for Transfer</strong> (in the toolbar or YubiKey menu). The file will be saved to your Desktop as <code>gpg-bridge-public-key.asc</code>.</p>
+          <p style="margin-top:10px;">Send that file to yourself via <strong>FlowCrypt</strong> (encrypted email), then open it on this computer.</p>
+          <p style="margin-top:10px;">Then click the button below to import it.</p>
+          <p style="margin-top:10px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.1); color:rgba(255,255,255,0.5); font-size:12px;">
+            No access to GPG Bridge on the old computer? Export manually via Terminal / Command Prompt:<br>
+            <code style="background:rgba(255,255,255,0.08);padding:2px 6px;border-radius:3px;font-size:11px;">gpg --export --armor your@email.com &gt; gpg-bridge-public-key.asc</code>
+          </p>
+        </div>
+        <button id="btn-import-file" class="nav-btn" style="width:100%;margin-top:2px;background:#4fc3f7;color:#000;">
+          Browse for Public Key File (.asc)
+        </button>
+      </div>
+    </div>
+
+    <!-- TEST-SIGN: verify everything works -->
+    <div class="step" data-step="test-sign">
+      <h2 class="step-heading">Testing Signing</h2>
+      <p class="step-subtext">Signing a test message end-to-end to confirm everything is working.</p>
+      <div class="warning-box" style="background:rgba(79,195,247,0.08);border-color:rgba(79,195,247,0.3);">
+        <div class="warning-title" style="color:#4fc3f7;">Action Required</div>
+        <p>1. A <strong>PIN entry window</strong> will open (on Windows it can take up to a minute the first time — check the taskbar).</p>
+        <p>2. Enter your <strong>User PIN</strong> (<span id="testsign-pin-hint">your User PIN</span>) in that window.</p>
+        <p>3. <strong>Touch your YubiKey</strong> when it starts blinking.</p>
+      </div>
+      <div class="step-status" id="testsign-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="testsign-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="testsign-output"></div>
+    </div>
+
+    <!-- SUCCESS: new YubiKey setup (first-time or replacement) -->
+    <div class="step" data-step="success-new">
+      <div class="success-icon">✅</div>
+      <div class="success-title">Setup Complete!</div>
+      <div class="success-subtext">Your YubiKey is ready for PGP signing.</div>
+
+      <div class="vagabond-note">
+        <strong>Next:</strong> Upload your new PGP key to Vagabond so your colleagues can verify your signatures.
+        If you are replacing a lost or damaged key, a <strong>Coordinator</strong> must also update the Vagabond policy to include the new key before you can authorize requests.
+      </div>
+
+      <div class="next-steps-box">
+        <h4>How to register your key in Vagabond</h4>
+        <ol>
+          <li>Open GPG Bridge (this window) — note the 6-digit passcode</li>
+          <li>In Vagabond, navigate to <strong>PGP Keys → Import Key</strong></li>
+          <li>Click <strong>Get Keys From GPG Keyring</strong></li>
+          <li>If prompted, visit <code>https://localhost:5151/connect</code> and accept the certificate</li>
+          <li>Enter the 6-digit passcode from GPG Bridge</li>
+          <li>Select your key and click <strong>Prove Key Ownership</strong></li>
+          <li>Enter your user PIN and touch your YubiKey when it blinks</li>
+        </ol>
+      </div>
+    </div>
+
+    <!-- SUCCESS: new computer migration -->
+    <div class="step" data-step="success-migrate">
+      <div class="success-icon">✅</div>
+      <div class="success-title">This Computer Is Ready!</div>
+      <div class="success-subtext">Your YubiKey is recognized on this machine and ready to sign — same key, new computer.</div>
+
+      <div class="next-steps-box">
+        <h4>You're all set</h4>
+        <ol>
+          <li>Keep GPG Bridge running in the background</li>
+          <li>When Vagabond asks to sign, enter the passcode shown in GPG Bridge</li>
+          <li>Enter your user PIN and touch your YubiKey when it blinks</li>
+        </ol>
+      </div>
+    </div>
+
+    <!-- CHANGE-PIN-FORM: enter current and new PINs (standalone change-pin pathway) -->
+    <div class="step" data-step="change-pin-form">
+      <h2 class="step-heading">Change PINs</h2>
+      <p class="step-subtext">Enter your current PINs and the new PINs you want to use.</p>
+
+      <div class="warning-box" style="background:rgba(239,83,80,0.1);border-color:rgba(239,83,80,0.4);">
+        <div class="warning-title" style="color:#ef9a9a;">⚠ Losing your Admin PIN means starting over</div>
+        <p>After 3 incorrect <strong>Admin PIN</strong> attempts the Admin PIN is permanently blocked. The only recovery is a full factory reset, which <strong>permanently deletes your PGP key</strong>.</p>
+        <p>After 3 incorrect <strong>User PIN</strong> attempts the User PIN is blocked, but can be unblocked using your Admin PIN via the Unblock User PIN pathway.</p>
+        <p><strong>Store both new PINs somewhere safe before continuing.</strong></p>
+      </div>
+
+      <div class="form-group" id="group-cur-user-pin">
+        <label for="input-cur-user-pin">Current User PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 6 characters)</span></label>
+        <input type="password" id="input-cur-user-pin" placeholder="your current user PIN" autocomplete="current-password" />
+        <div class="field-error" id="err-cur-user-pin">Current User PIN must be at least 6 characters.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-cur-user-pin-default">
+        ⚠ <strong>Default User PIN detected.</strong> Your YubiKey is still using the factory default "123456". This is insecure — you are changing it now, which is the right move.
+      </div>
+      <div class="form-group" id="group-new-user-pin">
+        <label for="input-new-user-pin">New User PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 6 characters)</span></label>
+        <input type="password" id="input-new-user-pin" placeholder="minimum 6 characters" autocomplete="new-password" />
+        <div class="field-error" id="err-new-user-pin">New User PIN must be at least 6 characters.</div>
+      </div>
+      <div class="form-group" id="group-new-user-pin-confirm">
+        <label for="input-new-user-pin-confirm">Confirm New User PIN</label>
+        <input type="password" id="input-new-user-pin-confirm" placeholder="repeat new user PIN" autocomplete="new-password" />
+        <div class="field-error" id="err-new-user-pin-confirm">PINs do not match.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-new-user-pin-default">
+        ⚠ <strong>Default PIN detected.</strong> "123456" is the YubiKey factory default User PIN — anyone who knows YubiKey defaults can use your key. Choose a unique PIN.
+      </div>
+      <div class="form-group" id="group-cur-admin-pin">
+        <label for="input-cur-admin-pin">Current Admin PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 8 characters)</span></label>
+        <input type="password" id="input-cur-admin-pin" placeholder="your current admin PIN" autocomplete="current-password" />
+        <div class="field-error" id="err-cur-admin-pin">Current Admin PIN must be at least 8 characters.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-cur-admin-pin-default">
+        ⚠ <strong>Default Admin PIN detected.</strong> Your YubiKey is still using the factory default "12345678". This is insecure — you are changing it now, which is the right move.
+      </div>
+      <div class="form-group" id="group-new-admin-pin">
+        <label for="input-new-admin-pin">New Admin PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 8 characters)</span></label>
+        <input type="password" id="input-new-admin-pin" placeholder="minimum 8 characters" autocomplete="new-password" />
+        <div class="field-error" id="err-new-admin-pin">New Admin PIN must be at least 8 characters.</div>
+      </div>
+      <div class="form-group" id="group-new-admin-pin-confirm">
+        <label for="input-new-admin-pin-confirm">Confirm New Admin PIN</label>
+        <input type="password" id="input-new-admin-pin-confirm" placeholder="repeat new admin PIN" autocomplete="new-password" />
+        <div class="field-error" id="err-new-admin-pin-confirm">PINs do not match.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-new-admin-pin-default">
+        ⚠ <strong>Default PIN detected.</strong> "12345678" is the YubiKey factory default Admin PIN — anyone who knows YubiKey defaults can perform admin operations. Choose a unique PIN.
+      </div>
+    </div>
+
+    <!-- CHANGE-PIN-RUN: execute the PIN change (auto-step) -->
+    <div class="step" data-step="change-pin-run">
+      <h2 class="step-heading">Changing PINs</h2>
+      <p class="step-subtext">Applying your new PINs to the YubiKey.</p>
+      <div class="step-status" id="changepinrun-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="changepinrun-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="changepinrun-output"></div>
+    </div>
+
+    <!-- SUCCESS: PIN change complete -->
+    <div class="step" data-step="success-change-pin">
+      <div class="success-icon">✅</div>
+      <div class="success-title">PINs Updated!</div>
+      <div class="success-subtext">Your YubiKey PINs have been changed successfully.</div>
+      <div class="next-steps-box">
+        <h4>What changed</h4>
+        <ol>
+          <li>Your <strong>User PIN</strong> is now the new value you entered — you'll need it every time you sign</li>
+          <li>Your <strong>Admin PIN</strong> is now the new value you entered — store it somewhere safe</li>
+        </ol>
+      </div>
+    </div>
+
+    <!-- UNBLOCK-PIN-FORM: enter admin PIN and new user PIN -->
+    <div class="step" data-step="unblock-pin-form">
+      <h2 class="step-heading">Unblock User PIN</h2>
+      <p class="step-subtext">Your User PIN was blocked after 3 incorrect attempts. Enter your Admin PIN to set a new User PIN.</p>
+
+      <div class="warning-box" style="background:rgba(239,83,80,0.1);border-color:rgba(239,83,80,0.4);">
+        <div class="warning-title" style="color:#ef9a9a;">⚠ Admin PIN required — cannot recover without it</div>
+        <p>If your Admin PIN is also blocked or lost, this pathway will not work. You must use the <strong>New YubiKey Setup</strong> pathway instead, which performs a full factory reset and <strong>permanently deletes your PGP key</strong>.</p>
+        <p><strong>Store your new User PIN somewhere safe before continuing.</strong></p>
+      </div>
+
+      <div class="form-group" id="group-unblock-admin-pin">
+        <label for="input-unblock-admin-pin">Admin PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 8 characters)</span></label>
+        <input type="password" id="input-unblock-admin-pin" placeholder="your admin PIN" autocomplete="current-password" />
+        <div class="field-error" id="err-unblock-admin-pin">Admin PIN must be at least 8 characters.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-unblock-admin-pin-default">
+        ⚠ <strong>Default Admin PIN detected.</strong> Your YubiKey Admin PIN is still set to the factory default "12345678". Consider changing it via the <strong>Change PINs</strong> pathway after unblocking.
+      </div>
+      <div class="form-group" id="group-unblock-new-user-pin">
+        <label for="input-unblock-new-user-pin">New User PIN <span style="color:rgba(255,255,255,0.4);font-size:10px;text-transform:none;">(min 6 characters)</span></label>
+        <input type="password" id="input-unblock-new-user-pin" placeholder="minimum 6 characters" autocomplete="new-password" />
+        <div class="field-error" id="err-unblock-new-user-pin">New User PIN must be at least 6 characters.</div>
+      </div>
+      <div class="form-group" id="group-unblock-new-user-pin-confirm">
+        <label for="input-unblock-new-user-pin-confirm">Confirm New User PIN</label>
+        <input type="password" id="input-unblock-new-user-pin-confirm" placeholder="repeat new user PIN" autocomplete="new-password" />
+        <div class="field-error" id="err-unblock-new-user-pin-confirm">PINs do not match.</div>
+      </div>
+      <div class="pin-default-warning" id="warn-unblock-new-user-pin-default">
+        ⚠ <strong>Default PIN detected.</strong> "123456" is the YubiKey factory default User PIN — anyone who knows YubiKey defaults can use your key. Choose a unique PIN.
+      </div>
+    </div>
+
+    <!-- UNBLOCK-PIN-RUN: execute the unblock (auto-step) -->
+    <div class="step" data-step="unblock-pin-run">
+      <h2 class="step-heading">Unblocking User PIN</h2>
+      <p class="step-subtext">Using your Admin PIN to reset and unblock the User PIN.</p>
+      <div class="step-status" id="unblockpinrun-status">
+        <span class="status-icon spinning">⟳</span>
+        <span id="unblockpinrun-status-text">Starting...</span>
+      </div>
+      <div class="output-panel" id="unblockpinrun-output"></div>
+    </div>
+
+    <!-- SUCCESS: unblock complete -->
+    <div class="step" data-step="success-unblock-pin">
+      <div class="success-icon">✅</div>
+      <div class="success-title">User PIN Unblocked!</div>
+      <div class="success-subtext">Your User PIN has been reset and is ready to use.</div>
+      <div class="next-steps-box">
+        <h4>Next steps</h4>
+        <ol>
+          <li>Use your new User PIN the next time you sign in Vagabond</li>
+          <li>Consider also updating your Admin PIN via <strong>Change PINs</strong> if you think it may have been compromised</li>
+        </ol>
+      </div>
+    </div>
+
+  </div><!-- /#step-content -->
+
+  <!-- ── Navigation bar ──────────────────────────────────────────────── -->
+  <div id="nav-bar">
+    <button class="nav-btn" id="btn-back">Back</button>
+    <button class="nav-btn" id="btn-next">Continue</button>
+  </div>
+
+</div><!-- /#wizard -->
+
+<script src="setup.js"></script>
+</body>
+</html>

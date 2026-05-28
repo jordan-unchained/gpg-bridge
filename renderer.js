@@ -22,3 +22,15 @@ window.electron.onYubiKeyTouchComplete((message) => {
     document.getElementById("yubikey-prompt").style.display = "none";
   }, 3000);
 });
+
+document.getElementById("setup-btn").addEventListener("click", () => {
+  window.electron.openSetupWizard();
+});
+
+document.getElementById("change-pins-btn").addEventListener("click", () => {
+  window.electron.openChangePins();
+});
+
+document.getElementById("unblock-pin-btn").addEventListener("click", () => {
+  window.electron.openUnblockPin();
+});

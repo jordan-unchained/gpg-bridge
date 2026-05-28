@@ -97,6 +97,45 @@
         color: #00ff00; /* Bright green color */
         font-weight: bold;
       }
+
+      /* YubiKey setup wizard launcher — sits below the log container in normal flow */
+      #setup-btn {
+        margin-top: 14px;
+        margin-bottom: 4px;
+        background: rgba(255, 255, 255, 0.10);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 6px;
+        color: rgba(255, 255, 255, 0.60);
+        font-size: 11px;
+        padding: 6px 16px;
+        cursor: pointer;
+        transition: background 0.15s, color 0.15s;
+      }
+      #setup-btn:hover {
+        background: rgba(255, 255, 255, 0.20);
+        color: #fff;
+      }
+
+      /* PIN management buttons row */
+      #pin-btn-row {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 20px;
+      }
+      .pin-btn {
+        background: rgba(255, 255, 255, 0.07);
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        border-radius: 6px;
+        color: rgba(255, 255, 255, 0.50);
+        font-size: 10px;
+        padding: 5px 12px;
+        cursor: pointer;
+        transition: background 0.15s, color 0.15s;
+      }
+      .pin-btn:hover {
+        background: rgba(255, 255, 255, 0.15);
+        color: #fff;
+      }
     </style>
   </head>
   <body>
@@ -108,6 +147,13 @@
     <div id="passcode"></div>
     <div id="status">Checking server status...</div>
     <div id="log-container"></div>
+
+    <button id="setup-btn" title="New computer, lost YubiKey, or first-time setup">🔑 PGP Key Setup</button>
+
+    <div id="pin-btn-row">
+      <button class="pin-btn" id="change-pins-btn" title="Change your User PIN and Admin PIN">🔒 Change PINs</button>
+      <button class="pin-btn" id="unblock-pin-btn" title="Unblock a blocked User PIN using your Admin PIN">🔓 Unblock User PIN</button>
+    </div>
 
     <script src="renderer.js"></script>
     <script>
