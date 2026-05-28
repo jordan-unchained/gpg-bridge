@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu } = require("electron");
+const { app, BrowserWindow, Tray, Menu, nativeImage } = require("electron");
 if (require('electron-squirrel-startup')) app.quit();
 const path = require("path");
 const WebSocket = require("ws");
@@ -115,7 +115,26 @@ function createWindow() {
 
 // Function to create the system tray
 function createTray() {
-  tray = new Tray(path.join(__dirname, "icons", "png", "32x32.png"));
+  // On macOS, the menu bar icon must be tagged as @2x (scaleFactor: 2.0) so that
+  // the 32x32 px image renders at 16x16 points — matching the height of other
+  // system tray icons. Without the scale factor, macOS treats it as a 32-point
+  // image and it appears roughly twice as large as every other menu bar icon.
+  let trayIcon;
+  if (process.platform === "darwin") {
+    const rawImage = nativeImage.createFromPath(
+      path.join(__dirname, "icons", "png", "32x32.png")
+    );
+    trayIcon = nativeImage.createFromBuffer(rawImage.toPNG(), {
+      scaleFactor: 2.0,
+    });
+    // Do not call setTemplateImage — icons/png/32x32.png is full-color (cannon
+    // on a light background), not a monochrome template. Template mode strips
+    // color and tints opaque pixels, which makes the branded icon disappear or
+    // look like a flat blob in the menu bar.
+  } else {
+    trayIcon = path.join(__dirname, "icons", "png", "32x32.png");
+  }
+  tray = new Tray(trayIcon);
   const contextMenu = Menu.buildFromTemplate([
     {
       label: "Show GPG Bridge UI",
