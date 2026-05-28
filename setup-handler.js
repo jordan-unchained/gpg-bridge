@@ -343,67 +343,6 @@ function killTrackedDetachedChildren() {
 process.on('exit', () => { try { killTrackedDetachedChildren(); } catch (_) {} });
 
 /**
- * True when a winget console line is spinner/progress noise rather than
- * user-facing status (progress bars, animation frames, bare percentages).
- */
-function isWingetNoiseLine(line) {
-  const t = line.trim();
-  if (!t) return true;
-  if (/^[-\\|/]+$/.test(t)) return true;
-  if (/[\u2580-\u259F\u25A0-\u25FF]/.test(t)) return true;
-  if (/^\d+(\.\d+)?\s*(KB|MB|GB)\s*\/\s*\d/i.test(t)) return true;
-  if (/^\d+\s*%$/.test(t)) return true;
-  const letters = (t.match(/[a-zA-Z]/g) || []).length;
-  if (t.length > 24 && letters < 3) return true;
-  return false;
-}
-
-/**
- * Map winget / installer failures to actionable messages (UAC cancel, etc.).
- */
-function formatWingetInstallFailure(productName, manualUrl, err) {
-  const detail = [err && err.stderr, err && err.message].filter(Boolean).join('\n');
-  if (/0x800704c7|canceled by the user|operation was canceled/i.test(detail)) {
-    return (
-      `${productName} install was canceled. Windows requires Administrator (UAC) approval ` +
-      `to install this software — click Yes on the prompt when it appears, or install from ` +
-      `${manualUrl} yourself and run this wizard again.`
-    );
-  }
-  if (/administrator|elevation|0x80070005|access is denied|requires elevation/i.test(detail)) {
-    return (
-      `${productName} needs Administrator (UAC) approval. Click Yes on the Windows prompt, ` +
-      `or install from ${manualUrl} and run this wizard again.`
-    );
-  }
-  const firstLine = detail.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !isWingetNoiseLine(l));
-  if (firstLine) {
-    return `${productName} installation failed: ${firstLine} Install manually from ${manualUrl}.`;
-  }
-  return `${productName} installation failed. Install manually from ${manualUrl}.`;
-}
-
-/**
- * Install a winget package with filtered console output and clear errors.
- * Machine-scope installers require UAC — cannot be bypassed from the app.
- */
-async function installViaWinget(wingetId, productName, manualUrl, sendProgress) {
-  sendProgress(
-    `Installing ${productName}… When Windows shows an Administrator (UAC) prompt, click Yes.`,
-    'warning',
-  );
-  try {
-    await runStreaming('winget', [
-      'install', '--id', wingetId,
-      '--silent', '--accept-package-agreements', '--accept-source-agreements',
-    ], sendProgress, { shell: true, filterLine: isWingetNoiseLine });
-  } catch (err) {
-    throw new Error(formatWingetInstallFailure(productName, manualUrl, err));
-  }
-  sendProgress(`${productName} installed.`, 'success');
-}
-
-/**
  * Spawn a command and stream stdout/stderr to `sendProgress`.
  * Resolves on exit code 0; rejects with a descriptive Error otherwise.
  *
@@ -412,8 +351,7 @@ async function installViaWinget(wingetId, productName, manualUrl, sendProgress) 
  *   detached    – Unix-only: process-group leader for ykman stdin prompts.
  *   filterLine  – if provided, lines for which this returns true are skipped.
  *
- * Defaults shell to false everywhere; callers that genuinely need the OS
- * shell (e.g. winget on Windows, which may resolve via PATHEXT) must opt
+ * Defaults shell to false everywhere; callers that need the OS shell must opt
  * in explicitly with `{ shell: true }` in opts.
  */
 function runStreaming(command, args, sendProgress, opts = {}) {
@@ -494,89 +432,161 @@ async function checkDependencies() {
 }
 
 /**
- * Auto-install all required tools for the current platform.
- * On macOS: Homebrew → gnupg, pinentry-mac, ykman
- * On Windows: winget → GPG4Win, YubiKey Manager
- * On Linux: apt / dnf → gnupg2, scdaemon, yubikey-manager
+ * Probe which required tools are missing and collect platform-specific install
+ * hints.  Each item has a human-readable `label`; install commands are built
+ * from only the missing pieces (e.g. `brew install ykman` when just ykman).
+ */
+async function getMissingDependencyReport() {
+  if (IS_MAC) {
+    const [gpg, pinentry, ykman, brewPath] = await Promise.all([
+      findGpgPath(),
+      findPinentryPath(),
+      findYkmanPath(),
+      findBrewPath(),
+    ]);
+    const items = [];
+    if (!gpg) items.push({ label: 'GPG (gnupg)', brewPkg: 'gnupg' });
+    if (!pinentry) items.push({ label: 'pinentry-mac', brewPkg: 'pinentry-mac' });
+    if (!ykman) items.push({ label: 'YubiKey Manager (ykman)', brewPkg: 'ykman' });
+    return { items, brewPath };
+  }
+
+  if (IS_WIN) {
+    const [gpg, ykman] = await Promise.all([findGpgPath(), findYkmanPath()]);
+    const items = [];
+    if (!gpg) {
+      items.push({
+        label: 'GPG4Win',
+        wingetId: 'GnuPG.Gpg4win',
+        manualUrl: 'https://gpg4win.org',
+      });
+    }
+    if (!ykman) {
+      items.push({
+        label: 'YubiKey Manager',
+        wingetId: 'Yubico.YubikeyManager',
+        manualUrl: 'https://www.yubico.com/support/download/yubikey-manager/',
+      });
+    }
+    return { items };
+  }
+
+  // Linux
+  const [gpg, ykman] = await Promise.all([
+    findGpgPath(),
+    findYkmanPath(),
+  ]);
+  const items = [];
+  if (!gpg) {
+    items.push({
+      label: 'GPG (gnupg2)',
+      aptPkgs: ['gnupg2', 'scdaemon'],
+      dnfPkgs: ['gnupg2', 'pcsc-lite'],
+    });
+  }
+  if (!ykman) {
+    items.push({
+      label: 'YubiKey Manager (yubikey-manager)',
+      aptPkgs: ['yubikey-manager'],
+      dnfPkgs: ['yubikey-manager'],
+    });
+  }
+  return { items };
+}
+
+/**
+ * Build platform-specific manual install guidance for missing dependencies.
+ * Only lists install commands for packages that are actually missing.
+ */
+function buildManualInstallInstructions(report) {
+  const { items } = report;
+  const lines = [
+    'The following required tools were not found:',
+    ...items.map((item) => `  • ${item.label}`),
+    '',
+  ];
+
+  if (IS_MAC) {
+    const brewPkgs = [...new Set(items.map((item) => item.brewPkg).filter(Boolean))];
+    if (!report.brewPath) {
+      lines.push('Install Homebrew from https://brew.sh (follow the instructions on that page).');
+    }
+    if (brewPkgs.length > 0) {
+      if (!report.brewPath) lines.push('Then run in Terminal:');
+      else lines.push('Run in Terminal:');
+      lines.push(`  brew install ${brewPkgs.join(' ')}`);
+    }
+  } else if (IS_WIN) {
+    lines.push(
+      'Install each missing tool using winget (Administrator / UAC approval required),',
+      'or download the installer from the vendor site:',
+      '',
+    );
+    for (const item of items) {
+      if (item.wingetId) {
+        lines.push(
+          `  winget install --id ${item.wingetId} --accept-package-agreements --accept-source-agreements`,
+        );
+      }
+      if (item.manualUrl) {
+        lines.push(`  Or download ${item.label} from ${item.manualUrl}`);
+      }
+      lines.push('');
+    }
+  } else if (IS_LINUX) {
+    const aptPkgs = [...new Set(items.flatMap((item) => item.aptPkgs || []))];
+    const dnfPkgs = [...new Set(items.flatMap((item) => item.dnfPkgs || []))];
+    if (aptPkgs.length > 0) {
+      lines.push('Debian / Ubuntu (apt):');
+      lines.push('  sudo apt-get update');
+      lines.push(`  sudo apt-get install -y ${aptPkgs.join(' ')}`);
+      lines.push('');
+    }
+    if (dnfPkgs.length > 0) {
+      lines.push('Fedora / RHEL (dnf):');
+      lines.push(`  sudo dnf install -y ${dnfPkgs.join(' ')}`);
+    }
+  }
+
+  lines.push('', 'After installing, click Retry below.');
+  return lines;
+}
+
+/**
+ * Pause the wizard with manual-install instructions when required tools are
+ * missing.  Throws so setup.js runAutoStep() surfaces Retry instead of exiting.
+ */
+async function requireManualDependencyInstall(sendProgress, report) {
+  if (report.items.length === 0) return;
+
+  sendProgress('Some required tools are missing.', 'warning');
+  for (const line of buildManualInstallInstructions(report)) {
+    sendProgress(line, 'info');
+  }
+
+  const summary = report.items.map((item) => item.label).join(', ');
+  throw new Error(
+    `Missing required tools: ${summary}. Install them manually, then click Retry.`
+  );
+}
+
+/**
+ * Verify required tools for the current platform and show manual install
+ * commands for anything missing.  Does not run package managers itself —
+ * the user installs dependencies and clicks Retry in the wizard.
  *
- * After successful install we clear the cached tool paths so the next
- * find*Path() call discovers the freshly installed binaries.
+ * After a successful check we clear the cached tool paths so the next
+ * find*Path() call discovers freshly installed binaries.
  */
 async function autoInstallDependencies(sendProgress) {
-  // Clear cached "not found" results so post-install lookups re-probe.
   _invalidatePathCache();
-  if (IS_MAC) {
-    // ── Step 1: Ensure Homebrew is present ──────────────────────────────────
-    let brew = await findBrewPath();
-    if (!brew) {
-      sendProgress('Homebrew not found — installing (this may take a few minutes)...', 'info');
-      // CI=1 suppresses Homebrew's interactive prompts
-      await runStreaming(
-        '/bin/bash',
-        ['-c', 'curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh | bash'],
-        sendProgress,
-        { env: { ...process.env, CI: '1', NONINTERACTIVE: '1' } },
-      );
-      brew = await findBrewPath();
-      if (!brew) throw new Error('Homebrew installation failed. Visit https://brew.sh to install manually.');
-      sendProgress('Homebrew installed.', 'success');
-    } else {
-      sendProgress(`Homebrew found at ${brew}.`, 'info');
-    }
 
-    // ── Step 2: Install GPG tools + ykman ───────────────────────────────────
-    // Check each package individually so we only call `brew install` for
-    // packages that are actually missing.  This avoids the "Warning: X is
-    // already installed and up-to-date" messages that alarm non-technical users.
-    const packages = ['gnupg', 'pinentry-mac', 'ykman'];
-    for (const pkg of packages) {
-      try {
-        const { stdout } = await execPromise(brew, ['list', '--versions', pkg]);
-        const version = stdout.trim();
-        if (version) {
-          sendProgress(`${pkg} — already installed (${version})`, 'info');
-          continue;
-        }
-      } catch (_) {
-        // `brew list` exits non-zero when the package is not installed — fall through to install
-      }
-      sendProgress(`Installing ${pkg}...`, 'info');
-      await runStreaming(brew, ['install', pkg], sendProgress);
-    }
-    sendProgress('All dependencies installed.', 'success');
-
-  } else if (IS_WIN) {
-    const gpg   = await findGpgPath();
-    const ykman = await findYkmanPath();
-
-    if (!gpg) {
-      await installViaWinget('GnuPG.Gpg4win', 'GPG4Win', 'https://gpg4win.org', sendProgress);
-      _invalidatePathCache();
-    } else {
-      sendProgress('GPG already installed.', 'info');
-    }
-
-    if (!ykman) {
-      await installViaWinget('Yubico.YubikeyManager', 'YubiKey Manager', 'https://www.yubico.com/support/download/yubikey-manager/', sendProgress);
-      _invalidatePathCache();
-    } else {
-      sendProgress('YubiKey Manager already installed.', 'info');
-    }
-
-  } else if (IS_LINUX) {
-    const hasApt = await findInPath('apt-get');
-    const hasDnf = await findInPath('dnf');
-    if (!hasApt && !hasDnf) {
-      throw new Error('Unsupported Linux package manager. Install gnupg2 and yubikey-manager manually.');
-    }
-    sendProgress(`Installing dependencies via ${hasApt ? 'apt' : 'dnf'}...`, 'info');
-    if (hasApt) {
-      await runStreaming('sudo', ['apt-get', 'install', '-y', 'gnupg2', 'scdaemon', 'yubikey-manager'], sendProgress);
-    } else {
-      await runStreaming('sudo', ['dnf', 'install', '-y', 'gnupg2', 'pcsc-lite', 'yubikey-manager'], sendProgress);
-    }
-    sendProgress('Dependencies installed.', 'success');
+  const report = await getMissingDependencyReport();
+  if (report.items.length > 0) {
+    await requireManualDependencyInstall(sendProgress, report);
   }
+
+  sendProgress('All dependencies found.', 'success');
 }
 
 /**
